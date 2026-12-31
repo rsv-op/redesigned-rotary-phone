@@ -85,27 +85,34 @@ Deno.serve(async (req: Request) => {
       return json({ error: "Invalid file path" }, 403);
     }
 
-    // 3. Download the file and enforce size and type.
+    // 3. Download the file. From here on, the PDF is deleted from Storage before this
+    //    function returns, whether extraction succeeds or fails, so no copy is kept.
     const { data: file, error: downloadError } = await admin.storage
       .from("documents")
       .download(path);
     if (downloadError || !file) return json({ error: "File not found" }, 404);
-    if (file.size > MAX_FILE_BYTES) return json({ error: "File is larger than 10 MB" }, 413);
 
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    if (bytes.byteLength > MAX_FILE_BYTES) return json({ error: "File is larger than 10 MB" }, 413);
-    if (!isPdfMagic(bytes)) return json({ error: "File is not a valid PDF" }, 415);
+    try {
+      if (file.size > MAX_FILE_BYTES) return json({ error: "File is larger than 10 MB" }, 413);
 
-    // 4. Extract text with unpdf and cap it at 24,000 characters.
-    const pdf = await getDocumentProxy(bytes);
-    const { text: rawText } = await extractText(pdf, { mergePages: true });
-    const { text, truncated } = capText(rawText);
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (bytes.byteLength > MAX_FILE_BYTES) return json({ error: "File is larger than 10 MB" }, 413);
+      if (!isPdfMagic(bytes)) return json({ error: "File is not a valid PDF" }, 415);
 
-    if (!text) {
-      return json({ error: "No readable text found. The PDF may be scanned." }, 422);
+      // 4. Extract text with unpdf and cap it at 24,000 characters.
+      const pdf = await getDocumentProxy(bytes);
+      const { text: rawText } = await extractText(pdf, { mergePages: true });
+      const { text, truncated } = capText(rawText);
+
+      if (!text) {
+        return json({ error: "No readable text found. The PDF may be scanned." }, 422);
+      }
+
+      return json({ text, truncated });
+    } finally {
+      const { error: removeError } = await admin.storage.from("documents").remove([path]);
+      if (removeError) console.error("could not delete uploaded PDF", removeError);
     }
-
-    return json({ text, truncated });
   } catch (err) {
     console.error("ingest failed", err);
     return json({ error: "Could not read this PDF" }, 500);

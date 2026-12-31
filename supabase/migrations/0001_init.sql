@@ -181,7 +181,13 @@ create policy "quiz_attempts: select own" on public.quiz_attempts
 drop policy if exists "quiz_attempts: insert own" on public.quiz_attempts;
 create policy "quiz_attempts: insert own" on public.quiz_attempts
   for insert to authenticated
-  with check (user_id = auth.uid());
+  with check (
+    user_id = auth.uid()
+    and exists (
+      select 1 from public.decks d
+      where d.id = deck_id and d.user_id = auth.uid()
+    )
+  );
 
 -- Explicit grants. Supabase's default privileges give anon and authenticated broad access
 -- to new public tables, so revoke everything first, then grant only what the app needs.
