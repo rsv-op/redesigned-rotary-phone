@@ -9,8 +9,8 @@ supabase/{config.toml,migrations/0001_init.sql,migrations/0002_storage.sql,funct
 
 ## Changes in this revision
 - Free limit is 3 uploads per ISO week (`plans.weekly_upload_limit`, `usage.period_week` such as `2026-W53`).
-  The monthly limit and the check in `ingest` were removed. `ingest` only records uploads;
-  `generate` (M3) enforces the limit.
+  The monthly limit was removed. Usage is counted only in `generate` (M3), after a successful generation,
+  for free users. `ingest` no longer touches `usage`, and `generate` enforces the limit.
 - Grants: `anon` and `authenticated` have all privileges revoked on every app table, then get explicit grants.
   - SELECT only: `plans`, `profiles`, `user_plans`, `usage`, `document_chunks`.
   - SELECT, INSERT and DELETE: `documents` (needed for upload and removal, with RLS restricting rows to the owner).
@@ -37,13 +37,15 @@ supabase/{config.toml,migrations/0001_init.sql,migrations/0002_storage.sql,funct
   their own `documents` rows (upload and removal). Confirm this interpretation.
 - The build spec was not attached to this workspace. No CLAUDE.md was created. Save the spec as CLAUDE.md to confirm
   that these choices match it.
-- Uploads are not blocked at the limit until `generate` exists, so a user can upload more than 3 files per week until M3.
+- Until M3 exists, usage is never counted, so the home screen shows 0 uploads and uploads are not limited.
+- CLAUDE.md (build spec) has not been added. The spec was not in the workspace. Once it is on the branch,
+  compare the code with it, especially the M1 schema, before any deploy.
 - Scanned PDFs yield no text and are marked `failed` with a message.
 - `build-apk.yml` downloads the APK with `eas build:list --json` and an inline parser. The JSON shape has not been checked against a real build.
 
 Open errors: none known. CI typecheck is expected to pass on push. The deploy job is manual only.
 
-Next: M3 (generate: study material from `document_chunks`, weekly upload limit enforcement).
+Next: add CLAUDE.md, check the code against the M1 schema, then M3 (generate: study material from `document_chunks`; counts a free-user upload after success).
 
 User must run: GitHub secrets (EXPO_TOKEN, SUPABASE_ACCESS_TOKEN, SUPABASE_PROJECT_REF,
 SUPABASE_DB_PASSWORD, EXPO_PUBLIC_SUPABASE_URL, EXPO_PUBLIC_SUPABASE_ANON_KEY;

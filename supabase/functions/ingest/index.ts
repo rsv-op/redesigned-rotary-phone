@@ -1,8 +1,8 @@
 // StudyForge document ingest edge function (M2)
 // Authenticates the caller, downloads their private file from Storage, extracts
 // text (PDF via unpdf; TXT/Markdown as UTF-8), caps the text at 24,000 characters,
-// chunks it into document_chunks, and records the upload in the current ISO week.
-// The weekly upload limit is NOT enforced here; generate (M3) enforces it.
+// and chunks it into document_chunks. It does NOT touch usage: uploads are counted
+// only by generate (M3), after a successful generation, for free users.
 import { createClient } from "npm:@supabase/supabase-js@2.57.0";
 import { extractText, getDocumentProxy } from "npm:unpdf@3.1.1";
 import { z } from "npm:zod@4";
@@ -24,16 +24,6 @@ function json(body: Record<string, unknown>, status = 200): Response {
     status,
     headers: { ...corsHeaders, "Content-Type": "application/json" },
   });
-}
-
-// ISO 8601 week key in UTC, e.g. "2026-W53". Matches Postgres to_char(..., 'IYYY-"W"IW').
-export function isoWeekKey(date: Date): string {
-  const d = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
-  const day = d.getUTCDay() || 7; // Monday = 1 ... Sunday = 7
-  d.setUTCDate(d.getUTCDate() + 4 - day); // Thursday of this ISO week
-  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
-  const week = Math.ceil(((d.getTime() - yearStart.getTime()) / 86_400_000 + 1) / 7);
-  return `${d.getUTCFullYear()}-W${String(week).padStart(2, "0")}`;
 }
 
 function isPdf(bytes: Uint8Array, mimeType: string, fileName: string): boolean {
@@ -206,12 +196,6 @@ Deno.serve(async (req: Request) => {
       })
       .eq("id", documentId);
     if (readyError) throw readyError;
-
-    const { error: usageError } = await admin.rpc("increment_weekly_uploads", {
-      p_user_id: userId,
-      p_week: isoWeekKey(new Date()),
-    });
-    if (usageError) throw usageError;
 
     return json({ documentId, status: "ready", chunkCount: chunks.length });
   } catch (err) {

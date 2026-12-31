@@ -25,7 +25,7 @@ supabase functions deploy ingest
 
 Signed-in users can only read `plans`, `profiles`, `user_plans` and `usage`; they have no write grants on them. Plan changes and usage counts are written only by server-side code using the service role key.
 
-- **Upload limit:** the Free plan allows 3 uploads per ISO week (`plans.weekly_upload_limit`, usage keyed by `usage.period_week`, e.g. `2026-W53`). `ingest` records each upload; the limit is enforced by `generate` (M3).
+- **Upload limit:** the Free plan allows 3 uploads per ISO week (`plans.weekly_upload_limit`, usage keyed by `usage.period_week`, e.g. `2026-W53`). Usage is counted only by `generate` (M3), after a successful generation, for free users. `ingest` does not change usage, and `generate` enforces the limit.
 - **Ingest:** `supabase/functions/ingest/index.ts` extracts text from PDFs with `unpdf` and from TXT/Markdown as UTF-8, caps the text at 24,000 characters, and stores chunks.
 
 ## GitHub Actions
