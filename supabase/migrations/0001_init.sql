@@ -1,18 +1,22 @@
 -- StudyForge core schema (M1)
 create extension if not exists pgcrypto;
 
--- Subscription catalog. Read-only to the app; entitlements are enforced server-side.
+-- Plan catalog. Read-only to the app.
+-- Weekly upload limits are enforced by the generate function (M3) using
+-- usage.uploads for the current ISO week (period_week, e.g. 2026-W53).
 create table if not exists public.plans (
   id text primary key,
   name text not null,
-  monthly_document_limit integer not null check (monthly_document_limit > 0),
+  weekly_upload_limit integer not null check (weekly_upload_limit > 0),
   max_file_bytes bigint not null check (max_file_bytes > 0),
-  created_at timestamptz not null default now()
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
 );
 
-insert into public.plans (id, name, monthly_document_limit, max_file_bytes) values
-  ('free', 'Free', 10, 10485760),
-  ('pro', 'Pro', 500, 52428800)
+-- Free tier: 3 uploads per ISO week, 10 MB per file.
+-- Pro limits are not defined yet; add the row when the spec sets them (M5).
+insert into public.plans (id, name, weekly_upload_limit, max_file_bytes) values
+  ('free', 'Free', 3, 10485760)
 on conflict (id) do nothing;
 
 create table if not exists public.profiles (
@@ -23,21 +27,25 @@ create table if not exists public.profiles (
   updated_at timestamptz not null default now()
 );
 
--- Current plan per user. Read-only to the app; updated by subscription webhooks (M5).
+-- Current plan per user. Read-only to the app; changed only by server-side
+-- code using the service role (subscription webhooks, M5).
 create table if not exists public.user_plans (
   user_id uuid primary key references auth.users(id) on delete cascade,
   plan_id text not null references public.plans(id),
   revenuecat_customer_id text,
+  created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
 
--- Monthly usage counters. Read-only to the app; incremented by the ingest function.
+-- Weekly usage counters. Read-only to the app; incremented only by the
+-- ingest function via increment_weekly_uploads() (service role).
 create table if not exists public.usage (
   user_id uuid not null references auth.users(id) on delete cascade,
-  period_month text not null check (period_month ~ '^[0-9]{4}-[0-9]{2}$'),
-  documents_ingested integer not null default 0 check (documents_ingested >= 0),
+  period_week text not null check (period_week ~ '^[0-9]{4}-W[0-9]{2}$'),
+  uploads integer not null default 0 check (uploads >= 0),
+  created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
-  primary key (user_id, period_month)
+  primary key (user_id, period_week)
 );
 
 create table if not exists public.documents (
@@ -132,8 +140,8 @@ create trigger on_auth_user_created
   after insert on auth.users
   for each row execute function public.handle_new_user();
 
--- Atomic usage counter used only by the ingest edge function (service role).
-create or replace function public.increment_document_usage(p_user_id uuid, p_month text)
+-- Atomic weekly upload counter, called only by the ingest function (service role).
+create or replace function public.increment_weekly_uploads(p_user_id uuid, p_week text)
 returns integer
 language plpgsql
 security definer
@@ -142,20 +150,18 @@ as $$
 declare
   v_count integer;
 begin
-  insert into public.usage (user_id, period_month, documents_ingested)
-  values (p_user_id, p_month, 1)
-  on conflict (user_id, period_month)
-  do update set
-    documents_ingested = public.usage.documents_ingested + 1,
-    updated_at = now()
-  returning documents_ingested into v_count;
+  insert into public.usage (user_id, period_week, uploads)
+  values (p_user_id, p_week, 1)
+  on conflict (user_id, period_week)
+  do update set uploads = public.usage.uploads + 1
+  returning uploads into v_count;
 
   return v_count;
 end;
 $$;
 
-revoke all on function public.increment_document_usage(uuid, text) from public, anon, authenticated;
-grant execute on function public.increment_document_usage(uuid, text) to service_role;
+revoke all on function public.increment_weekly_uploads(uuid, text) from public, anon, authenticated;
+grant execute on function public.increment_weekly_uploads(uuid, text) to service_role;
 
 -- Row level security
 alter table public.plans enable row level security;
@@ -173,7 +179,8 @@ drop policy if exists "profiles are readable by owner" on public.profiles;
 create policy "profiles are readable by owner" on public.profiles
   for select to authenticated using (auth.uid() = id);
 
--- plan and usage are deliberately SELECT-only for the app
+-- user_plans and usage: SELECT-only for the owner. No write policies exist,
+-- and the grants below give the app no write privilege either.
 drop policy if exists "user plans are readable by owner" on public.user_plans;
 create policy "user plans are readable by owner" on public.user_plans
   for select to authenticated using (auth.uid() = user_id);
@@ -206,7 +213,22 @@ drop policy if exists "chunks are selectable by owner" on public.document_chunks
 create policy "chunks are selectable by owner" on public.document_chunks
   for select to authenticated using (auth.uid() = user_id);
 
+-- Explicit grants. Supabase's default privileges give anon and authenticated
+-- broad access to new public tables, so revoke everything first, then grant
+-- only what the app needs.
+revoke all on public.plans, public.profiles, public.user_plans, public.usage,
+  public.documents, public.document_chunks from anon, authenticated;
+
 grant usage on schema public to authenticated;
-grant select on public.plans, public.profiles, public.user_plans, public.usage,
-  public.documents, public.document_chunks to authenticated;
-grant insert, delete on public.documents to authenticated;
+
+-- Read-only catalog and account data for the signed-in user.
+grant select on public.plans to authenticated;
+grant select on public.profiles to authenticated;
+grant select on public.user_plans to authenticated;
+grant select on public.usage to authenticated;
+
+-- Documents: the owner can list, add (upload metadata) and remove their own rows.
+-- Status, text and chunk fields are written only by ingest (service role).
+grant select, insert, delete on public.documents to authenticated;
+
+grant select on public.document_chunks to authenticated;

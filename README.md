@@ -23,7 +23,10 @@ supabase db push
 supabase functions deploy ingest
 ```
 
-`plans`, `user_plans`, and `usage` are read-only to the app. Quota checks, text extraction, chunking, and usage increments happen in `supabase/functions/ingest/index.ts` using the service role key.
+Signed-in users can only read `plans`, `profiles`, `user_plans` and `usage`; they have no write grants on them. Plan changes and usage counts are written only by server-side code using the service role key.
+
+- **Upload limit:** the Free plan allows 3 uploads per ISO week (`plans.weekly_upload_limit`, usage keyed by `usage.period_week`, e.g. `2026-W53`). `ingest` records each upload; the limit is enforced by `generate` (M3).
+- **Ingest:** `supabase/functions/ingest/index.ts` extracts text from PDFs with `unpdf` and from TXT/Markdown as UTF-8, caps the text at 24,000 characters, and stores chunks.
 
 ## GitHub Actions
 
@@ -43,9 +46,9 @@ One-time setup before the first APK build (in GitHub Codespaces or a local termi
 npm install
 npx expo install --fix
 npx eas-cli@latest login
-npx eas-cli@latest init
+npx eas-cli@latest init                   # writes the EAS project ID into app.json
 npx eas-cli@latest credentials -p android   # choose `preview`, set up a new keystore
-git add package.json package-lock.json eas.json
+git add package.json package-lock.json app.json eas.json
 git commit -m "Link EAS project"
 git push
 ```

@@ -11,6 +11,7 @@ import {
 import { useFocusEffect, useRouter } from "expo-router";
 
 import { supabase } from "../src/lib/supabase";
+import { isoWeekKey } from "../src/lib/week";
 
 type DocumentRow = {
   id: string;
@@ -24,17 +25,17 @@ type DocumentRow = {
 
 type PlanRow = {
   plan_id: string;
-  plans: { name: string; monthly_document_limit: number } | null;
+  plans: { name: string; weekly_upload_limit: number } | null;
 };
 
-type UsageRow = { documents_ingested: number } | null;
+type UsageRow = { uploads: number } | null;
 
 export default function Home() {
   const router = useRouter();
   const [documents, setDocuments] = useState<DocumentRow[]>([]);
   const [planName, setPlanName] = useState("Free");
   const [used, setUsed] = useState(0);
-  const [limit, setLimit] = useState(10);
+  const [limit, setLimit] = useState(3);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -49,7 +50,7 @@ export default function Home() {
       return;
     }
     const userId = userData.user.id;
-    const month = new Date().toISOString().slice(0, 7);
+    const week = isoWeekKey(new Date());
 
     // plan and usage are read-only views for the client
     const [docsResult, planResult, usageResult] = await Promise.all([
@@ -60,14 +61,14 @@ export default function Home() {
         .order("created_at", { ascending: false }),
       supabase
         .from("user_plans")
-        .select("plan_id, plans ( name, monthly_document_limit )")
+        .select("plan_id, plans ( name, weekly_upload_limit )")
         .eq("user_id", userId)
         .maybeSingle(),
       supabase
         .from("usage")
-        .select("documents_ingested")
+        .select("uploads")
         .eq("user_id", userId)
-        .eq("period_month", month)
+        .eq("period_week", week)
         .maybeSingle(),
     ]);
 
@@ -80,9 +81,9 @@ export default function Home() {
     const plan = planResult.data as PlanRow | null;
     if (plan?.plans) {
       setPlanName(plan.plans.name);
-      setLimit(plan.plans.monthly_document_limit);
+      setLimit(plan.plans.weekly_upload_limit);
     }
-    setUsed(((usageResult.data as UsageRow)?.documents_ingested) ?? 0);
+    setUsed((usageResult.data as UsageRow)?.uploads ?? 0);
     setLoading(false);
     setRefreshing(false);
   }, []);
@@ -122,8 +123,8 @@ export default function Home() {
       </View>
 
       <View style={styles.quota}>
-        <Text style={styles.quotaLabel}>{planName} plan · this month</Text>
-        <Text style={styles.quotaValue}>{used} / {limit} documents ingested</Text>
+        <Text style={styles.quotaLabel}>{planName} plan · this week</Text>
+        <Text style={styles.quotaValue}>{used} / {limit} uploads used</Text>
       </View>
 
       <Pressable style={styles.button} onPress={() => router.push("/upload")}>

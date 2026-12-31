@@ -1,8 +1,10 @@
 // StudyForge document ingest edge function (M2)
 // Authenticates the caller, downloads their private file from Storage, extracts
-// text, chunks it, stores document_chunks, and increments monthly usage.
-// Client has read-only access to plan/usage; quota enforcement happens here.
+// text (PDF via unpdf; TXT/Markdown as UTF-8), caps the text at 24,000 characters,
+// chunks it into document_chunks, and records the upload in the current ISO week.
+// The weekly upload limit is NOT enforced here; generate (M3) enforces it.
 import { createClient } from "npm:@supabase/supabase-js@2.57.0";
+import { extractText, getDocumentProxy } from "npm:unpdf@3.1.1";
 import { z } from "npm:zod@4";
 
 const corsHeaders = {
@@ -13,8 +15,9 @@ const corsHeaders = {
 };
 
 const requestSchema = z.object({ documentId: z.uuid() });
-const MAX_CHUNK_CHARS = 1200;
-const CHUNK_OVERLAP = 150;
+export const MAX_EXTRACTED_CHARS = 24_000;
+export const MAX_CHUNK_CHARS = 1200;
+export const CHUNK_OVERLAP = 150;
 
 function json(body: Record<string, unknown>, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -23,120 +26,56 @@ function json(body: Record<string, unknown>, status = 200): Response {
   });
 }
 
-function decodePdfLiteral(raw: string): string {
-  return raw.replace(/\\([nrtbf()\\]|[0-7]{1,3})/g, (_match, esc: string) => {
-    if (/^[0-7]/.test(esc)) return String.fromCharCode(parseInt(esc, 8));
-    switch (esc) {
-      case "n": return "\n";
-      case "r": return "\r";
-      case "t": return "\t";
-      case "b": return "\b";
-      case "f": return "\f";
-      default: return esc;
-    }
-  });
+// ISO 8601 week key in UTC, e.g. "2026-W53". Matches Postgres to_char(..., 'IYYY-"W"IW').
+export function isoWeekKey(date: Date): string {
+  const d = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+  const day = d.getUTCDay() || 7; // Monday = 1 ... Sunday = 7
+  d.setUTCDate(d.getUTCDate() + 4 - day); // Thursday of this ISO week
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  const week = Math.ceil(((d.getTime() - yearStart.getTime()) / 86_400_000 + 1) / 7);
+  return `${d.getUTCFullYear()}-W${String(week).padStart(2, "0")}`;
 }
 
-function decodePdfHex(raw: string): string {
-  const hex = raw.replace(/\s+/g, "");
-  if (hex.length < 4) return "";
-  const bytes = new Uint8Array(Math.floor(hex.length / 2));
-  for (let i = 0; i < bytes.length; i++) {
-    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  }
-  if (bytes[0] === 0xfe || bytes[0] === 0xff) {
-    return new TextDecoder("utf-16be").decode(bytes.subarray(2));
-  }
-  return new TextDecoder("latin1").decode(bytes);
-}
-
-function extractTextOperators(content: string): string {
-  const parts: string[] = [];
-  const tokenRegex = /\((?:\\.|[^\\)])*\)|<[0-9A-Fa-f\s]+>|(Td|TD|T\*|Tj|TJ)/g;
-  let match: RegExpExecArray | null;
-  while ((match = tokenRegex.exec(content)) !== null) {
-    const token = match[0];
-    if (token === "Td" || token === "TD" || token === "T*") {
-      parts.push("\n");
-    } else if (token.startsWith("(")) {
-      parts.push(decodePdfLiteral(token.slice(1, -1)));
-    } else if (token.startsWith("<")) {
-      parts.push(decodePdfHex(token.slice(1, -1)));
-    }
-  }
-  return parts
-    .join("")
-    .replace(/[ \t]*\n[ \t]*/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-}
-
-async function inflatePdfStream(data: Uint8Array): Promise<Uint8Array | null> {
-  for (const format of ["deflate", "deflate-raw"]) {
-    try {
-      const stream = new Blob([new Uint8Array(data)])
-        .stream()
-        .pipeThrough(new DecompressionStream(format));
-      return new Uint8Array(await new Response(stream).arrayBuffer());
-    } catch {
-      // Try the other zlib variant.
-    }
-  }
-  return null;
-}
-
-// Best-effort extraction for text-based PDFs (FlateDecode or uncompressed).
-// Scanned PDFs and custom-font CMaps are not supported yet.
-async function extractPdfText(bytes: Uint8Array): Promise<string> {
-  const latin1 = Array.from(bytes, (b) => String.fromCharCode(b)).join("");
-  const streamRegex = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
-  const pages: string[] = [];
-  let match: RegExpExecArray | null;
-
-  while ((match = streamRegex.exec(latin1)) !== null) {
-    const raw = new Uint8Array(Array.from(match[1], (ch) => ch.charCodeAt(0)));
-    const header = latin1.slice(Math.max(0, match.index - 300), match.index);
-    let content: string | null = null;
-
-    if (header.includes("/FlateDecode")) {
-      const inflated = await inflatePdfStream(raw);
-      if (inflated) content = new TextDecoder("latin1").decode(inflated);
-    } else if (!match[1].includes("\0")) {
-      content = match[1];
-    }
-
-    if (!content) continue;
-    const text = extractTextOperators(content);
-    if (text) pages.push(text);
-  }
-
-  return pages.join("\n").trim();
-}
-
-async function extractText(bytes: Uint8Array, mimeType: string, fileName: string): Promise<string> {
-  const isPdf =
+function isPdf(bytes: Uint8Array, mimeType: string, fileName: string): boolean {
+  return (
     mimeType === "application/pdf" ||
     fileName.toLowerCase().endsWith(".pdf") ||
     (bytes.length >= 5 &&
-      bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46 && bytes[4] === 0x2d);
+      bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46 && bytes[4] === 0x2d)
+  );
+}
 
-  if (isPdf) {
-    const text = await extractPdfText(bytes);
-    if (!text) {
-      throw new Error("Could not extract text from this PDF (scanned or unsupported font encoding).");
-    }
-    return text;
-  }
+export async function extractDocumentText(
+  bytes: Uint8Array,
+  mimeType: string,
+  fileName: string,
+): Promise<string> {
+  let raw: string;
 
-  if (
+  if (isPdf(bytes, mimeType, fileName)) {
+    const pdf = await getDocumentProxy(bytes);
+    const result = await extractText(pdf, { mergePages: true });
+    raw = result.text;
+  } else if (
     mimeType.startsWith("text/") ||
     mimeType === "application/octet-stream" ||
     /\.(txt|md|markdown)$/i.test(fileName)
   ) {
-    return new TextDecoder("utf-8", { fatal: false }).decode(bytes).replace(/\0/g, "").trim();
+    raw = new TextDecoder("utf-8", { fatal: false }).decode(bytes).replace(/\0/g, "");
+  } else {
+    throw new Error(`Unsupported file type: ${mimeType || fileName}`);
   }
 
-  throw new Error(`Unsupported file type: ${mimeType || fileName}`);
+  // Cap by Unicode code points so the limit is in characters, not UTF-16 units.
+  const text = Array.from(raw.replace(/\r\n/g, "\n").trim()).slice(0, MAX_EXTRACTED_CHARS).join("");
+  if (!text) {
+    throw new Error(
+      isPdf(bytes, mimeType, fileName)
+        ? "Could not extract text from this PDF (it may be scanned)."
+        : "Document contains no readable text",
+    );
+  }
+  return text;
 }
 
 export function chunkText(text: string, maxChars = MAX_CHUNK_CHARS, overlap = CHUNK_OVERLAP): string[] {
@@ -210,27 +149,15 @@ Deno.serve(async (req: Request) => {
       return json({ error: "Invalid storage path" }, 403);
     }
 
-    // Enforce the user's plan quota server-side.
+    // Per-file size limit from the user's plan. The weekly upload limit is enforced in generate (M3).
     const { data: planRow, error: planError } = await admin
       .from("user_plans")
-      .select("plans ( monthly_document_limit, max_file_bytes )")
+      .select("plans ( max_file_bytes )")
       .eq("user_id", userId)
       .maybeSingle();
     if (planError) throw planError;
     const plan = Array.isArray(planRow?.plans) ? planRow?.plans[0] : planRow?.plans;
     if (!plan) return json({ error: "No active plan found" }, 403);
-
-    const periodMonth = new Date().toISOString().slice(0, 7);
-    const { data: usageRow, error: usageError } = await admin
-      .from("usage")
-      .select("documents_ingested")
-      .eq("user_id", userId)
-      .eq("period_month", periodMonth)
-      .maybeSingle();
-    if (usageError) throw usageError;
-    if ((usageRow?.documents_ingested ?? 0) >= plan.monthly_document_limit) {
-      return json({ error: "Monthly document limit reached for your plan", code: "PLAN_LIMIT" }, 402);
-    }
 
     const { data: file, error: downloadError } = await admin.storage
       .from("documents")
@@ -249,7 +176,7 @@ Deno.serve(async (req: Request) => {
     if (processingError) throw processingError;
 
     const bytes = new Uint8Array(await file.arrayBuffer());
-    const text = await extractText(bytes, doc.mime_type ?? "", doc.file_name ?? "");
+    const text = await extractDocumentText(bytes, doc.mime_type ?? "", doc.file_name ?? "");
     const chunks = chunkText(text);
     if (chunks.length === 0) throw new Error("Document contains no readable text");
 
@@ -280,11 +207,11 @@ Deno.serve(async (req: Request) => {
       .eq("id", documentId);
     if (readyError) throw readyError;
 
-    const { error: usageIncrementError } = await admin.rpc("increment_document_usage", {
+    const { error: usageError } = await admin.rpc("increment_weekly_uploads", {
       p_user_id: userId,
-      p_month: periodMonth,
+      p_week: isoWeekKey(new Date()),
     });
-    if (usageIncrementError) throw usageIncrementError;
+    if (usageError) throw usageError;
 
     return json({ documentId, status: "ready", chunkCount: chunks.length });
   } catch (err) {
