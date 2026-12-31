@@ -1,0 +1,52 @@
+name: Build APK
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+      EXPO_PUBLIC_SUPABASE_URL: ${{ secrets.EXPO_PUBLIC_SUPABASE_URL }}
+      EXPO_PUBLIC_SUPABASE_ANON_KEY: ${{ secrets.EXPO_PUBLIC_SUPABASE_ANON_KEY }}
+      EXPO_PUBLIC_REVENUECAT_ANDROID_KEY: ${{ secrets.EXPO_PUBLIC_REVENUECAT_ANDROID_KEY }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: npm install --no-audit --no-fund
+      # EAS cloud builds can't see runner env vars, so copy them into the profile
+      - name: Add public env to EAS profile
+        run: |
+          node -e '
+          const fs = require("fs");
+          const eas = JSON.parse(fs.readFileSync("eas.json", "utf8"));
+          const env = Object.fromEntries(Object.entries(process.env)
+            .filter(([k, v]) => k.startsWith("EXPO_PUBLIC_") && v));
+          if (!env.EXPO_PUBLIC_SUPABASE_URL || !env.EXPO_PUBLIC_SUPABASE_ANON_KEY)
+            throw new Error("Supabase secrets are missing");
+          eas.build.preview.env = env;
+          fs.writeFileSync("eas.json", JSON.stringify(eas, null, 2));
+          '
+      - run: npx --yes eas-cli@latest build --platform android --profile preview --non-interactive
+      - name: Download APK from EAS
+        id: apk
+        shell: bash
+        run: |
+          URL=$(npx --yes eas-cli@latest build:list --json --limit 1 --platform android --build-profile preview --non-interactive \
+            | node -e '
+              const raw = JSON.parse(require("fs").readFileSync(0, "utf8"));
+              const builds = Array.isArray(raw) ? raw : (raw.data ?? []);
+              const url = builds.find((b) => b.status === "finished")?.artifacts?.applicationArchiveUrl;
+              if (!url) throw new Error("No finished APK found in EAS build list");
+              console.log(url);
+            ')
+          curl -fsSL "$URL" -o studyforge-preview.apk
+          ls -lh studyforge-preview.apk
+      - name: Upload downloadable APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: studyforge-android-apk
+          path: studyforge-preview.apk
+          if-no-files-found: error

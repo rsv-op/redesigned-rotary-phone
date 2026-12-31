@@ -1,22 +1,21 @@
-# Build output
+node_modules/
+.expo/
 dist/
+expo-env.d.ts
+.env
+.env*.local
+*.jks
+credentials.json
+
+# Build output / packaged artifacts
 build/
 out/
 target/
-
-# Dependencies
-node_modules/
-.venv/
-venv/
+*.zip
+*.tar.gz
 
 # Caches and local files
 __pycache__/
 *.py[cod]
 .DS_Store
-.env
-.env.*
 *.log
-
-# Packaged artifacts
-*.zip
-*.tar.gz

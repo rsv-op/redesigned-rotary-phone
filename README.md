@@ -1,25 +1,55 @@
-# redesigned-rotary-phone
+# StudyForge
 
-Clean repository ready for a new application, with a GitHub Actions pipeline that builds the app and publishes downloadable packages.
+Expo (SDK 54) + Supabase app for turning uploaded notes and documents into study material.
 
-## How the build works
-
-1. Add your application source to this repository.
-2. `scripts/build.sh` detects common project types (Node.js, Python, Rust, Go, or a static `index.html` site) and builds them, or you can edit the script to run your own build commands.
-3. The script must leave the finished, ready-to-run output in `dist/`.
-4. `.github/workflows/build.yml` runs on every push, pull request, and manual trigger (`Run workflow` in the Actions tab). It packages `dist/` into a `.zip` and `.tar.gz` and uploads them as downloadable workflow artifacts.
-5. Pushing a version tag such as `v1.0.0` additionally creates a GitHub Release with both archives attached, so they can be downloaded from the Releases page.
-
-## Build locally
+## Local setup
 
 ```bash
-bash scripts/build.sh
+cp .env.example .env      # fill in your Supabase URL and anon key
+npm install
+npx expo install --fix
+npm start
 ```
 
-The generated `dist/` directory is ignored by Git; only source files should be committed.
+Typecheck: `npm run typecheck`.
 
-## Downloading a build
+## Supabase setup
 
-- **Latest tagged release:** open the repository's **Releases** page and download the `.zip` or `.tar.gz`.
-- **Any branch or manual run:** open **Actions → Build and publish**, select a run, and download the build artifact from the run summary.
-- **Via `gh`:** `gh release download <tag>` or `gh run download <run-id>`.
+Migrations live in `supabase/migrations/` (`0001_init.sql` core schema, `0002_storage.sql` private `documents` bucket). Apply them and deploy the ingest edge function with:
+
+```bash
+supabase link --project-ref "$SUPABASE_PROJECT_REF"
+supabase db push
+supabase functions deploy ingest
+```
+
+`plans`, `user_plans`, and `usage` are read-only to the app. Quota checks, text extraction, chunking, and usage increments happen in `supabase/functions/ingest/index.ts` using the service role key.
+
+## GitHub Actions
+
+### CI and Supabase deploy (`.github/workflows/ci-supabase.yml`)
+- Runs `tsc --noEmit` on every push.
+- When triggered manually (`Actions → CI and Supabase deploy → Run workflow`), also pushes migrations and deploys Edge Functions.
+
+Required secrets: `SUPABASE_ACCESS_TOKEN`, `SUPABASE_PROJECT_REF`, `SUPABASE_DB_PASSWORD`.
+
+### Build APK (`.github/workflows/build-apk.yml`)
+- Manual workflow that runs `eas build --platform android --profile preview`, then downloads the finished APK and uploads it as a downloadable workflow artifact (`studyforge-android-apk`).
+- Required secrets: `EXPO_TOKEN`, `EXPO_PUBLIC_SUPABASE_URL`, `EXPO_PUBLIC_SUPABASE_ANON_KEY` (`EXPO_PUBLIC_REVENUECAT_ANDROID_KEY` is optional until M5).
+
+One-time setup before the first APK build (in GitHub Codespaces or a local terminal with EAS login):
+
+```bash
+npm install
+npx expo install --fix
+npx eas-cli@latest login
+npx eas-cli@latest init
+npx eas-cli@latest credentials -p android   # choose `preview`, set up a new keystore
+git add package.json package-lock.json eas.json
+git commit -m "Link EAS project"
+git push
+```
+
+Then run **Build APK** from the Actions tab and download `studyforge-android-apk` from the run summary (or from expo.dev/EAS).
+
+See `PROGRESS.md` for milestone status and assumptions.
