@@ -5,6 +5,7 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from "react-native";
 import { useRouter } from "expo-router";
@@ -14,9 +15,7 @@ import { File } from "expo-file-system";
 import { config } from "../src/config";
 import { supabase } from "../src/lib/supabase";
 
-type Stage = "idle" | "uploading" | "ingesting";
-
-function randomObjectId(): string {
+function randomUuid(): string {
   const bytes = Array.from({ length: 16 }, () => Math.floor(Math.random() * 256));
   bytes[6] = (bytes[6] & 0x0f) | 0x40;
   bytes[8] = (bytes[8] & 0x3f) | 0x80;
@@ -24,19 +23,23 @@ function randomObjectId(): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-function normalizeMime(mimeType: string | null | undefined, name: string): string {
-  const lower = name.toLowerCase();
-  if (lower.endsWith(".pdf")) return "application/pdf";
-  if (lower.endsWith(".md") || lower.endsWith(".markdown")) return "text/markdown";
-  if (lower.endsWith(".txt")) return "text/plain";
-  return mimeType || "application/octet-stream";
+// Characters, not UTF-16 units, to match the server-side cap.
+function capText(raw: string): { text: string; truncated: boolean } {
+  const chars = Array.from(raw.replace(/\r\n/g, "\n").trim());
+  return {
+    text: chars.slice(0, config.maxTextChars).join(""),
+    truncated: chars.length > config.maxTextChars,
+  };
 }
 
-async function invokeIngest(documentId: string): Promise<number> {
-  const { data, error } = await supabase.functions.invoke("ingest", {
-    body: { documentId },
-  });
+async function currentUserId(): Promise<string> {
+  const { data, error } = await supabase.auth.getUser();
+  if (error || !data.user) throw new Error("Your session has expired. Please sign in again.");
+  return data.user.id;
+}
 
+async function readPdfText(path: string): Promise<{ text: string; truncated: boolean }> {
+  const { data, error } = await supabase.functions.invoke("ingest", { body: { path } });
   if (error) {
     const context = (error as { context?: Response }).context;
     let message: string | null = null;
@@ -45,146 +48,175 @@ async function invokeIngest(documentId: string): Promise<number> {
         const body = (await context.json()) as { error?: string };
         message = body.error ?? null;
       } catch {
-        // Error response was not JSON; fall back to the Supabase error below.
+        // Not JSON; fall back to the generic error below.
       }
     }
     throw new Error(message ?? error.message);
   }
-
-  const result = data as { error?: string; chunkCount?: number } | null;
-  if (!result || result.error) {
-    throw new Error(result?.error ?? "Ingestion failed.");
+  const result = data as { text?: string; truncated?: boolean; error?: string } | null;
+  if (!result || result.error || typeof result.text !== "string") {
+    throw new Error(result?.error ?? "Could not read this PDF.");
   }
-  return result.chunkCount ?? 0;
+  return { text: result.text, truncated: result.truncated === true };
 }
 
 export default function Upload() {
   const router = useRouter();
-  const [stage, setStage] = useState<Stage>("idle");
+  const [title, setTitle] = useState("");
+  const [pasted, setPasted] = useState("");
+  const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [chunks, setChunks] = useState<number | null>(null);
-  const [failedDocumentId, setFailedDocumentId] = useState<string | null>(null);
 
-  async function ingestExisting(documentId: string) {
-    setStage("ingesting");
+  async function saveDocument(docTitle: string, rawText: string) {
+    const { text, truncated } = capText(rawText);
+    if (!text) throw new Error("There is no text to save.");
+
+    const userId = await currentUserId();
+    const { error: insertError } = await supabase
+      .from("documents")
+      .insert({ user_id: userId, title: docTitle, text });
+    if (insertError) throw insertError;
+
+    if (truncated) {
+      setStatus(`Saved. Only the first ${config.maxTextChars.toLocaleString()} characters were kept.`);
+    } else {
+      setStatus("Saved to your notes.");
+    }
+    setTimeout(() => router.replace("/home"), truncated ? 1500 : 600);
+  }
+
+  async function savePasted() {
     setError(null);
-    setStatus("Processing document...");
+    setStatus(null);
+    if (!pasted.trim()) {
+      setError("Paste some text first.");
+      return;
+    }
+    setBusy(true);
     try {
-      const count = await invokeIngest(documentId);
-      setChunks(count);
-      setFailedDocumentId(null);
-      setStatus(`Document ready — ${count} chunk${count === 1 ? "" : "s"} indexed.`);
+      await saveDocument(title.trim() || "Pasted notes", pasted);
     } catch (err) {
-      setFailedDocumentId(documentId);
-      setError(err instanceof Error ? err.message : "Ingestion failed.");
-      setStatus(null);
+      setError(err instanceof Error ? err.message : "Could not save your notes.");
     } finally {
-      setStage("idle");
+      setBusy(false);
     }
   }
 
-  async function pickAndUpload() {
+  async function pickFile() {
     setError(null);
     setStatus(null);
-    setChunks(null);
-    setFailedDocumentId(null);
 
     const result = await DocumentPicker.getDocumentAsync({
-      type: ["application/pdf", "text/plain", "text/markdown", "*/*"],
+      type: ["application/pdf", "text/plain"],
       copyToCacheDirectory: true,
       multiple: false,
     });
-
     if (result.canceled) return;
-    const picked = result.assets[0];
-    const mimeType = normalizeMime(picked.mimeType, picked.name);
 
-    if (!config.allowedMimeTypes.includes(mimeType as (typeof config.allowedMimeTypes)[number])) {
-      setError("Unsupported file type. Please choose a PDF, TXT, or Markdown file.");
+    const picked = result.assets[0];
+    const lower = picked.name.toLowerCase();
+    const isPdf = lower.endsWith(".pdf") || picked.mimeType === "application/pdf";
+    const isTxt = lower.endsWith(".txt") || picked.mimeType === "text/plain";
+    if (!isPdf && !isTxt) {
+      setError("Choose a PDF or .txt file.");
       return;
     }
     if (picked.size != null && picked.size > config.maxUploadBytes) {
-      setError("File is too large. The maximum size is 10 MB.");
+      setError("That file is larger than 10 MB.");
       return;
     }
 
+    const baseName = picked.name.replace(/\.(pdf|txt)$/i, "");
+    setBusy(true);
     try {
-      const { data: userData, error: userError } = await supabase.auth.getUser();
-      if (userError || !userData.user) throw new Error("Your session has expired. Please sign in again.");
+      const docTitle = title.trim() || baseName || "Untitled notes";
 
-      setStage("uploading");
-      setStatus("Reading file...");
+      if (isTxt) {
+        const text = await new File(picked.uri).text();
+        await saveDocument(docTitle, text);
+        return;
+      }
+
+      // PDF: upload to the user's Storage folder, then ask ingest for the text.
+      const userId = await currentUserId();
       const bytes = await new File(picked.uri).bytes();
       if (bytes.byteLength > config.maxUploadBytes) {
-        throw new Error("File is too large. The maximum size is 10 MB.");
+        throw new Error("That file is larger than 10 MB.");
       }
 
-      const safeName = picked.name.replace(/[^a-zA-Z0-9._-]/g, "_");
-      const storagePath = `${userData.user.id}/${randomObjectId()}/${safeName}`;
-
-      setStatus("Uploading...");
+      setStatus("Uploading…");
+      const path = `${userId}/${randomUuid()}.pdf`;
       const { error: uploadError } = await supabase.storage
         .from("documents")
-        .upload(storagePath, bytes, { contentType: mimeType, upsert: false });
+        .upload(path, bytes, { contentType: "application/pdf", upsert: false });
       if (uploadError) throw uploadError;
 
-      setStatus("Saving document...");
-      const { data: doc, error: insertError } = await supabase
-        .from("documents")
-        .insert({
-          user_id: userData.user.id,
-          title: picked.name.replace(/\.[^.]+$/, ""),
-          file_name: picked.name,
-          mime_type: mimeType,
-          byte_size: bytes.byteLength,
-          storage_path: storagePath,
-        })
-        .select("id")
-        .single();
-
-      if (insertError || !doc) {
-        await supabase.storage.from("documents").remove([storagePath]);
-        throw insertError ?? new Error("Could not save document metadata.");
-      }
-
-      await ingestExisting(doc.id);
+      setStatus("Reading PDF…");
+      const { text } = await readPdfText(path);
+      await saveDocument(docTitle, text);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Upload failed.");
+      setError(err instanceof Error ? err.message : "Could not read this file.");
       setStatus(null);
-      setStage("idle");
+    } finally {
+      setBusy(false);
     }
   }
 
-  const busy = stage !== "idle";
-
   return (
-    <ScrollView contentContainerStyle={styles.container}>
-      <Text style={styles.title}>Upload study material</Text>
+    <ScrollView contentContainerStyle={styles.container} keyboardShouldPersistTaps="handled">
+      <Text style={styles.title}>Upload notes</Text>
       <Text style={styles.subtitle}>
-        PDF, TXT, or Markdown up to 10 MB. Your file is stored privately and indexed for study.
+        Paste text, or choose a .txt or PDF file up to 10 MB. Only the first 24,000 characters are kept.
       </Text>
 
-      <Pressable style={[styles.button, busy && styles.buttonDisabled]} onPress={pickAndUpload} disabled={busy}>
-        {busy ? <ActivityIndicator color="#FFFFFF" /> : <Text style={styles.buttonText}>Choose document</Text>}
+      <Text style={styles.label}>Title (optional)</Text>
+      <TextInput
+        style={styles.input}
+        value={title}
+        onChangeText={setTitle}
+        placeholder="e.g. Cardiac cycle lecture"
+        placeholderTextColor="#64748B"
+        editable={!busy}
+      />
+
+      <Text style={styles.label}>Paste text</Text>
+      <TextInput
+        style={[styles.input, styles.multiline]}
+        value={pasted}
+        onChangeText={setPasted}
+        placeholder="Paste your notes here"
+        placeholderTextColor="#64748B"
+        multiline
+        textAlignVertical="top"
+        editable={!busy}
+      />
+      <Pressable
+        style={[styles.button, busy && styles.buttonDisabled]}
+        onPress={savePasted}
+        disabled={busy}
+      >
+        <Text style={styles.buttonText}>Save pasted text</Text>
+      </Pressable>
+
+      <Text style={styles.or}>or</Text>
+
+      <Pressable
+        style={[styles.buttonSecondary, busy && styles.buttonDisabled]}
+        onPress={pickFile}
+        disabled={busy}
+      >
+        {busy ? <ActivityIndicator color="#FFFFFF" /> : <Text style={styles.buttonText}>Choose .txt or PDF</Text>}
       </Pressable>
 
       {status ? <Text style={styles.status}>{status}</Text> : null}
       {error ? <Text style={styles.error}>{error}</Text> : null}
-      {chunks !== null ? (
-        <View style={styles.success}>
-          <Text style={styles.successText}>Ingestion complete — {chunks} chunks ready.</Text>
-        </View>
-      ) : null}
-      {failedDocumentId ? (
-        <Pressable style={styles.retry} onPress={() => ingestExisting(failedDocumentId)} disabled={busy}>
-          <Text style={styles.retryText}>Retry ingestion</Text>
-        </Pressable>
-      ) : null}
 
-      <Pressable style={styles.back} onPress={() => router.replace("/home")}>
-        <Text style={styles.backText}>Back to library</Text>
-      </Pressable>
+      <View style={styles.footer}>
+        <Pressable onPress={() => router.replace("/home")} disabled={busy}>
+          <Text style={styles.backText}>Back to notes</Text>
+        </Pressable>
+      </View>
     </ScrollView>
   );
 }
@@ -194,7 +226,7 @@ const styles = StyleSheet.create({
     flexGrow: 1,
     padding: 24,
     backgroundColor: "#0F172A",
-    gap: 12,
+    gap: 10,
   },
   title: {
     color: "#F8FAFC",
@@ -208,10 +240,35 @@ const styles = StyleSheet.create({
     lineHeight: 20,
     marginBottom: 8,
   },
+  label: {
+    color: "#CBD5E1",
+    fontSize: 13,
+    fontWeight: "600",
+    marginTop: 4,
+  },
+  input: {
+    backgroundColor: "#1E293B",
+    borderColor: "#334155",
+    borderWidth: 1,
+    borderRadius: 10,
+    color: "#F8FAFC",
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    fontSize: 15,
+  },
+  multiline: {
+    minHeight: 160,
+  },
   button: {
     backgroundColor: "#6366F1",
     borderRadius: 10,
-    paddingVertical: 15,
+    paddingVertical: 14,
+    alignItems: "center",
+  },
+  buttonSecondary: {
+    backgroundColor: "#334155",
+    borderRadius: 10,
+    paddingVertical: 14,
     alignItems: "center",
   },
   buttonDisabled: {
@@ -222,6 +279,11 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: "600",
   },
+  or: {
+    color: "#94A3B8",
+    textAlign: "center",
+    marginVertical: 4,
+  },
   status: {
     color: "#CBD5E1",
     fontSize: 14,
@@ -231,27 +293,8 @@ const styles = StyleSheet.create({
     fontSize: 14,
     lineHeight: 20,
   },
-  success: {
-    backgroundColor: "#14532D",
-    borderRadius: 10,
-    padding: 12,
-  },
-  successText: {
-    color: "#DCFCE7",
-    fontSize: 14,
-  },
-  retry: {
-    alignSelf: "flex-start",
-    paddingVertical: 8,
-  },
-  retryText: {
-    color: "#A5B4FC",
-    fontSize: 14,
-    fontWeight: "600",
-  },
-  back: {
-    alignSelf: "flex-start",
-    marginTop: 24,
+  footer: {
+    marginTop: 16,
   },
   backText: {
     color: "#94A3B8",

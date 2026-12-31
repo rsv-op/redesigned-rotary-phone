@@ -1,14 +1,13 @@
--- StudyForge document storage (M2)
+-- StudyForge private Storage bucket for uploaded PDFs (M2).
+-- Objects are stored at <user_id>/<random-id>.pdf. Each user can only touch their own folder.
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 values (
   'documents',
   'documents',
   false,
-  52428800,
+  10485760,
   array[
     'application/pdf',
-    'text/plain',
-    'text/markdown',
     'application/octet-stream'
   ]
 )
@@ -17,8 +16,6 @@ on conflict (id) do update set
   file_size_limit = excluded.file_size_limit,
   allowed_mime_types = excluded.allowed_mime_types;
 
--- Objects are stored at <user_id>/<document_id>/<file_name>.
--- Storage policies restrict each user to their own top-level folder.
 drop policy if exists "documents bucket select own folder" on storage.objects;
 create policy "documents bucket select own folder" on storage.objects
   for select to authenticated

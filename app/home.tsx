@@ -10,32 +10,21 @@ import {
 } from "react-native";
 import { useFocusEffect, useRouter } from "expo-router";
 
+import { config } from "../src/config";
 import { supabase } from "../src/lib/supabase";
-import { isoWeekKey } from "../src/lib/week";
+import { currentWeekStart, remainingUploads } from "../src/lib/usage";
 
 type DocumentRow = {
   id: string;
   title: string;
-  file_name: string;
-  status: "uploaded" | "processing" | "ready" | "failed";
-  chunk_count: number;
-  error: string | null;
   created_at: string;
 };
-
-type PlanRow = {
-  plan_id: string;
-  plans: { name: string; weekly_upload_limit: number } | null;
-};
-
-type UsageRow = { uploads: number } | null;
 
 export default function Home() {
   const router = useRouter();
   const [documents, setDocuments] = useState<DocumentRow[]>([]);
-  const [planName, setPlanName] = useState("Free");
+  const [plan, setPlan] = useState<"free" | "pro">("free");
   const [used, setUsed] = useState(0);
-  const [limit, setLimit] = useState(3);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -50,26 +39,21 @@ export default function Home() {
       return;
     }
     const userId = userData.user.id;
-    const week = isoWeekKey(new Date());
 
-    // plan and usage are read-only views for the client
-    const [docsResult, planResult, usageResult] = await Promise.all([
-      supabase
-        .from("documents")
-        .select("id, title, file_name, status, chunk_count, error, created_at")
-        .eq("user_id", userId)
-        .order("created_at", { ascending: false }),
-      supabase
-        .from("user_plans")
-        .select("plan_id, plans ( name, weekly_upload_limit )")
-        .eq("user_id", userId)
-        .maybeSingle(),
+    // profiles.plan and usage are read-only for the app.
+    const [profileResult, usageResult, docsResult] = await Promise.all([
+      supabase.from("profiles").select("plan").eq("id", userId).maybeSingle(),
       supabase
         .from("usage")
-        .select("uploads")
+        .select("count")
         .eq("user_id", userId)
-        .eq("period_week", week)
+        .eq("week", currentWeekStart())
         .maybeSingle(),
+      supabase
+        .from("documents")
+        .select("id, title, created_at")
+        .eq("user_id", userId)
+        .order("created_at", { ascending: false }),
     ]);
 
     if (docsResult.error) {
@@ -77,13 +61,9 @@ export default function Home() {
     } else {
       setDocuments((docsResult.data ?? []) as DocumentRow[]);
     }
-
-    const plan = planResult.data as PlanRow | null;
-    if (plan?.plans) {
-      setPlanName(plan.plans.name);
-      setLimit(plan.plans.weekly_upload_limit);
-    }
-    setUsed((usageResult.data as UsageRow)?.uploads ?? 0);
+    if (profileResult.data?.plan === "pro") setPlan("pro");
+    else setPlan("free");
+    setUsed(usageResult.data?.count ?? 0);
     setLoading(false);
     setRefreshing(false);
   }, []);
@@ -99,6 +79,8 @@ export default function Home() {
     await supabase.auth.signOut();
     router.replace("/login");
   }
+
+  const remaining = remainingUploads(plan, used);
 
   return (
     <ScrollView
@@ -116,37 +98,43 @@ export default function Home() {
       }
     >
       <View style={styles.header}>
-        <Text style={styles.title}>StudyForge</Text>
+        <Text style={styles.title}>{config.appName}</Text>
         <Pressable onPress={signOut}>
           <Text style={styles.link}>Sign out</Text>
         </Pressable>
       </View>
 
       <View style={styles.quota}>
-        <Text style={styles.quotaLabel}>{planName} plan · this week</Text>
-        <Text style={styles.quotaValue}>{used} / {limit} uploads used</Text>
+        <Text style={styles.quotaLabel}>
+          {plan === "pro" ? "Pro plan" : "Free plan · this week"}
+        </Text>
+        <Text style={styles.quotaValue}>
+          {plan === "pro"
+            ? "Unlimited uploads"
+            : `${remaining} of ${config.freeWeeklyUploadLimit} uploads left`}
+        </Text>
       </View>
 
       <Pressable style={styles.button} onPress={() => router.push("/upload")}>
-        <Text style={styles.buttonText}>Upload document</Text>
+        <Text style={styles.buttonText}>Upload notes</Text>
       </Pressable>
 
       {error ? <Text style={styles.error}>{error}</Text> : null}
 
-      <Text style={styles.sectionTitle}>Your documents</Text>
+      <Text style={styles.sectionTitle}>Your notes</Text>
       {loading ? (
         <ActivityIndicator color="#A5B4FC" style={styles.spinner} />
       ) : documents.length === 0 ? (
-        <Text style={styles.empty}>No documents yet. Upload a PDF, TXT, or Markdown file to get started.</Text>
+        <Text style={styles.empty}>
+          No notes yet. Paste text or pick a .txt or PDF file to get started.
+        </Text>
       ) : (
         documents.map((doc) => (
           <View key={doc.id} style={styles.card}>
             <Text style={styles.docTitle}>{doc.title}</Text>
             <Text style={styles.docMeta}>
-              {doc.file_name} · {doc.status}
-              {doc.status === "ready" ? ` · ${doc.chunk_count} chunks` : ""}
+              Added {new Date(doc.created_at).toLocaleDateString()}
             </Text>
-            {doc.error ? <Text style={styles.docError}>{doc.error}</Text> : null}
           </View>
         ))
       )}
@@ -235,11 +223,6 @@ const styles = StyleSheet.create({
     color: "#94A3B8",
     fontSize: 12,
     marginTop: 4,
-  },
-  docError: {
-    color: "#FCA5A5",
-    fontSize: 12,
-    marginTop: 6,
   },
   error: {
     color: "#FCA5A5",

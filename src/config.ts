@@ -17,14 +17,18 @@ if (!parsed.success) {
   );
 }
 
+// Audience for generated study material (CLAUDE.md section 3).
+export const NICHE = "nursing students";
+
+// Free tier: 3 uploads per ISO week. Pro is unlimited.
+export const FREE_WEEKLY_UPLOAD_LIMIT = 3;
+
 export const config = {
+  appName: "StudyForge",
   supabaseUrl: parsed.data.EXPO_PUBLIC_SUPABASE_URL,
   supabaseAnonKey: parsed.data.EXPO_PUBLIC_SUPABASE_ANON_KEY,
+  niche: NICHE,
+  freeWeeklyUploadLimit: FREE_WEEKLY_UPLOAD_LIMIT,
   maxUploadBytes: 10 * 1024 * 1024,
-  allowedMimeTypes: [
-    "application/pdf",
-    "text/plain",
-    "text/markdown",
-    "application/octet-stream",
-  ],
+  maxTextChars: 24_000,
 } as const;
