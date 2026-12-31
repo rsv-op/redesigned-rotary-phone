@@ -1,0 +1,22 @@
+# Build output
+dist/
+build/
+out/
+target/
+
+# Dependencies
+node_modules/
+.venv/
+venv/
+
+# Caches and local files
+__pycache__/
+*.py[cod]
+.DS_Store
+.env
+.env.*
+*.log
+
+# Packaged artifacts
+*.zip
+*.tar.gz
