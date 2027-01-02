@@ -11,6 +11,6 @@ Assumptions:
 - Policies: every read and write rule is limited to auth.uid(). quiz_attempts insert also requires the deck to belong to the user.
 - home.tsx lists documents until decks exist (M3/M4).
 - usage is never written yet (generate is M3), so the home screen shows full weekly quota.
-Open errors: none known. Migrations not yet applied to a database. generate not built. PR #1 not merged (owner merges).
+Open errors: EAS project not linked (no projectId in app.json). Build APK run 53258825988 failed at the EAS build step; logs were unavailable, so the cause is unconfirmed. No manual "CI and Supabase deploy" run has happened, so migrations are not applied to a database. generate not built. PR #1 merged.
 Next: M3 Generate (supabase/functions/generate/index.ts, src/lib/schema.ts). Needs OPENAI_API_KEY secret. generate may use only the caller's own documents; the free limit must hold under parallel requests.
 User must run: deploy via "CI and Supabase deploy" after review; set OPENAI_API_KEY in Supabase function secrets before M3 testing.
